@@ -51,7 +51,7 @@ export function chooseComputerAction(state: GameState): Action {
       const d = definition(state, action.card);
       value += 4 + d.power! * .08 + (d.profession === '先锋' ? 1.2 : 0) - unitsAt(state, action.position, side).length * 1.8;
       value += (side === 'blue' ? 9 - action.position.r : action.position.r - 1) * .6;
-      value -= Math.abs(action.position.c - 5) * .22;
+      value -= Math.abs(action.position.c - targetFor(side).c) * .22;
       if (d.profession === '医疗' && !own.some(u => u.hp < definition(state, u.id).hp!)) value -= 2.5;
     }
     if (action.type === 'move') {

@@ -3,6 +3,9 @@
   "appName": "再连接",
   "webDir": "dist",
   "backgroundColor": "#171c19",
+  "plugins": {
+    "SystemBars": { "hidden": true, "initialViewportFitValueHint": "cover" }
+  },
   "android": {
     "backgroundColor": "#171c19",
     "allowMixedContent": false,

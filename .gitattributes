@@ -1,4 +1,8 @@
 * text=auto eol=lf
 *.md whitespace=-blank-at-eol
 *.cmd text eol=crlf
+*.bat text eol=crlf
 *.png binary
+*.ico binary
+*.ttf binary
+apps/client/public/fonts/OFL.txt whitespace=-blank-at-eol

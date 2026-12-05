@@ -1,6 +1,7 @@
 package com.reconnection.tactics;
 
 import android.os.Bundle;
+import android.graphics.Color;
 import androidx.activity.EdgeToEdge;
 import android.view.WindowManager;
 import androidx.core.view.WindowInsetsCompat;
@@ -13,6 +14,7 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+        getWindow().getDecorView().setBackgroundColor(Color.rgb(12, 17, 24));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         hideSystemBars();
     }

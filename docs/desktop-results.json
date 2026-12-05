@@ -1,0 +1,15 @@
+{
+  "date": "2026-12-05T06:58:05.007Z",
+  "origin": "reconnection://game/index.html?demo",
+  "packaged": true,
+  "checks": [
+    "Offline custom protocol",
+    "Sandboxed renderer",
+    "Local texture and worker assets",
+    "Drag deploy and facing",
+    "Native file export (dialog path selected by harness)",
+    "Pause and save",
+    "AI turn"
+  ],
+  "errors": []
+}

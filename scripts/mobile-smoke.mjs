@@ -11,7 +11,7 @@ page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
 async function check(name, work) { await work(); checks.push(name); console.log('PASS ' + name); }
 async function point(r, c, zoom = 1) {
   const bounds = await page.locator('canvas').boundingBox(); assert.ok(bounds);
-  return { x: bounds.x + (410 + (50 + (c - .5) * 80 - 410) * zoom) * bounds.width / 820,
+  return { x: bounds.x + (330 + (50 + (c - .5) * 80 - 330) * zoom) * bounds.width / 660,
     y: bounds.y + (410 + (50 + (r - .5) * 80 - 410) * zoom) * bounds.height / 820 };
 }
 async function tapCell(r, c, zoom = 1) { const p = await point(r, c, zoom); await page.touchscreen.tap(p.x, p.y); }
@@ -31,7 +31,7 @@ try {
     await page.getByRole('button', { name: /进入战术演练/ }).tap(); await page.locator('canvas').waitFor();
   });
   await check('手机战场、手牌与结束回合同屏显示', async () => {
-    for (const selector of ['canvas', '.friendly-rail', '.operation-right > .end-turn']) {
+    for (const selector of ['canvas', '.friendly-rail', '.friendly-rail .end-turn']) {
       const bounds = await page.locator(selector).boundingBox(); assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.y + bounds.height <= 391, selector + JSON.stringify(bounds));
     }
     await page.screenshot({ path: 'artifacts/mobile/battle-landscape.png' });
@@ -56,8 +56,8 @@ try {
       await page.waitForTimeout(25);
     }
     await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-    await page.getByRole('dialog', { name: '确认部署' }).waitFor();
-    await page.getByRole('button', { name: '确认执行', exact: true }).tap();
+    await page.locator('.board-canvas.aiming').waitFor();
+    await tapCell(7, 4);
     const saved = await state(); assert.equal(saved.players.blue.cp, 16); assert.equal(saved.players.blue.deployed, 2);
     const unit = Object.values(saved.units).find(u => saved.cards[u.id].definition === 'd3' && u.owner === 'blue');
     assert.deepEqual([unit.r, unit.c], [8, 4]);
@@ -66,7 +66,7 @@ try {
     await page.getByRole('button', { name: '放大地图', exact: true }).tap();
     await page.getByRole('button', { name: '还原地图', exact: true }).filter({ hasText: '150%' }).waitFor();
     await tapCell(6, 4, 1.5);
-    assert.equal(await page.locator('.detail-title h2').innerText(), '刃线');
+    assert.equal(await page.locator('.info-panel .tooltip-title h2').innerText(), '刃线');
     const attack = await page.locator('.operator-actions').getByRole('button', { name: /^攻击/ }).boundingBox(); assert.ok(attack.y + attack.height <= 390);
     await page.screenshot({ path: 'artifacts/mobile/zoom-and-actions.png' });
     await page.getByRole('button', { name: '还原地图', exact: true }).tap();

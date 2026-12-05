@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyAction, assertState, createGame, newUnit } from './engine';
+import { applyAction, assertState, createGame, newUnit, CENTER_COL } from './engine';
 import { chooseComputerAction } from './opponent';
 import type { GameState } from './types';
 
@@ -18,10 +18,10 @@ describe('规则约束下的训练 AI', () => {
     };
     for (const def of ['v2', 'v3']) { const card = detach(def); card.zone = 'removed'; state.players.blue.removed.push(card.id); }
     state.players.blue.score = 2;
-    const card = detach('v1'); card.zone = 'board'; state.units[card.id] = newUnit(state, card.id, { r: 2, c: 5 }, 0); state.units[card.id].deployed = 0;
+    const card = detach('v1'); card.zone = 'board'; state.units[card.id] = newUnit(state, card.id, { r: 2, c: CENTER_COL }, 0); state.units[card.id].deployed = 0;
     assertState(state);
     const action = chooseComputerAction(state), outcome = applyAction(state, action);
-    expect(action).toMatchObject({ type: 'move', unit: card.id, position: { r: 1, c: 5 } });
+    expect(action).toMatchObject({ type: 'move', unit: card.id, position: { r: 1, c: CENTER_COL } });
     expect(outcome.ok && outcome.state.winner).toBe('blue');
     expect(outcome.ok && outcome.state.players.blue.cp).toBe(state.players.blue.cp);
   });

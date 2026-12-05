@@ -24,7 +24,10 @@ try {
     New-Item -ItemType Directory -Path $releaseFolder -Force | Out-Null
     $apkDestination = Join-Path $releaseFolder ("ReConnection-Android-" + $gamePackage.version + '-debug.apk')
     Copy-Item -LiteralPath android/app/build/outputs/apk/debug/app-debug.apk -Destination $apkDestination
-    $apkHash = (Get-FileHash -LiteralPath $apkDestination -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hashAlgorithm = [Security.Cryptography.SHA256]::Create()
+    $apkStream = [IO.File]::OpenRead($apkDestination)
+    try { $apkHash = ([BitConverter]::ToString($hashAlgorithm.ComputeHash($apkStream))).Replace('-', '').ToLowerInvariant() }
+    finally { $apkStream.Dispose(); $hashAlgorithm.Dispose() }
     [IO.File]::WriteAllText($apkDestination + '.sha256', $apkHash + '  ' + (Split-Path $apkDestination -Leaf) + [Environment]::NewLine)
     Write-Output $apkDestination
 } finally { Pop-Location }

@@ -1,17 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { catalog, defaultDeck, definitions, validateDeck } from '../../../packages/content';
 import { actionCost, applyAction, attackRange, blocked, canEnter, createGame, damageValue, definition,
-  deploymentArea, elementName, frozen, getView, inRange, legalMoves, loadGame, moveCost, other, sideName, unitsAt } from '../../../packages/rules/engine';
+  deploymentArea, elementName, ELEMENT_THRESHOLD, frozen, getView, inRange, isDeployment, legalMoves, loadGame, moveCost, other, sideName, unitsAt } from '../../../packages/rules/engine';
 import type { Action, CardInstance, Direction, GameState, Position, Side, Unit } from '../../../packages/rules/types';
-import { Board, displayPosition } from './Board';
-import type { BoardEffect, BoardModel } from './Board';
+import { Board, BOARD_W, BOARD_H, displayPosition, screenToBoard } from './Board';
+import type { BoardModel } from './Board';
 import { readSave, readSession, saveGame } from './storage';
 import type { OpponentMode } from './storage';
-import { CardArt } from './OperatorArt';
+
 import { readPreferences, writePreferences, readDeck, writeDeck } from './preferences';
 import type { Preferences } from './preferences';
 import { gameAudio } from './audio';
 import { desktopClient, exitGame, exportGameFile, listenNative, nativeMobile, platformName, toggleFullscreen } from './platform';
+import { CardArt } from './OperatorArt';
 
 type Intent = 'inspect' | 'deploy' | 'move' | 'attack' | 'heal' | 'command';
 type Pending = { action: Action; title: string; description: string; direction?: boolean };
@@ -20,11 +21,20 @@ const professions = ['先锋', '近卫', '重装', '特种', '狙击', '术士',
 const arrows = ['↑', '→', '↓', '←'];
 const professionShort: Record<string, string> = { 先锋: 'V', 近卫: 'G', 重装: 'D', 特种: 'S', 狙击: 'N', 术士: 'C', 医疗: 'M', 辅助: 'A' };
 
+function HandCardFace({ data, cost }: { data: (typeof definitions)[number]; cost: number }) {
+  return <>
+    <div className="card-top"><span>{data.profession ?? `${data.grade} 指令`}</span><b className={cost > data.cost ? 'increased' : ''}>◇{cost}</b></div>
+    <CardArt data={data} /><div className="card-bottom"><strong>{data.name}</strong><span>{data.kind === 'operator' ? `${data.mode === 'melee' ? '近战' : '远程'} · ${data.profession === '医疗' ? '医疗' : data.damage === 'arts' ? '法术' : data.damage === 'true' ? '真实' : '物理'}` : data.target === 'global' ? '全局指令' : data.target === 'ally' ? '己方目标' : '敌方目标'}</span></div>
+    {data.kind === 'operator' && <div className="card-combat"><b title={data.profession === '医疗' ? '治疗量' : '攻击力'}>{data.power}</b><span>{professionShort[data.profession!]}</span><b title="生命">{data.hp}</b></div>}<i className="test-stamp">TEST</i>
+  </>;
+}
+
 function Mark({ small = false }: { small?: boolean }) {
   return <svg className={small ? 'brand-mark small' : 'brand-mark'} viewBox="0 0 60 60" fill="none" aria-hidden="true">
-    <path d="M30 4 56 49H4L30 4Z" stroke="currentColor" strokeWidth="3" />
-    <path d="m30 18 15 26H15l15-26Z" fill="currentColor" opacity=".28" />
-    <path d="M30 31v19M20 42h20" stroke="currentColor" strokeWidth="2" />
+    <path d="M30 4 55 30 30 56 5 30Z" stroke="currentColor" strokeWidth="3" />
+    <path d="M30 15 43 30 30 45 17 30Z" fill="currentColor" opacity=".18" />
+    <path d="M30 4v11M30 45v11M5 30h11M44 30h11" stroke="currentColor" strokeWidth="2" />
+    <circle cx="30" cy="30" r="4.5" fill="currentColor" />
   </svg>;
 }
 function Modal({ title, children, onClose, wide = false }: { title: string; children: React.ReactNode; onClose?: () => void; wide?: boolean }) {
@@ -37,8 +47,8 @@ function Modal({ title, children, onClose, wide = false }: { title: string; chil
   </div>;
 }
 function Resource({ player, enemy = false }: { player: { cp: number; cap: number }; enemy?: boolean }) {
-  return <div className={`resource ${enemy ? 'enemy' : ''}`}><span className="eyebrow">{enemy ? '敌方' : '我方'}指挥点</span>
-    <div className="resource-number"><span className="diamond">◇</span><strong key={player.cp}>{player.cp.toString().padStart(2, '0')}</strong><span> / {player.cap}</span></div>
+  return <div className={`resource ${enemy ? 'enemy' : ''}`}><span className="eyebrow">指挥点</span>
+    <div className="resource-number"><span className="diamond">◇</span><strong>{player.cp.toString().padStart(2, '0')}</strong><span> / {player.cap}</span></div>
     <div className="resource-line"><i style={{ width: `${100 * player.cp / player.cap}%` }} /></div>
   </div>;
 }
@@ -50,6 +60,8 @@ export function App() {
   const [viewer, setViewer] = useState<Side>('blue');
   const [handoff, setHandoff] = useState<Side>();
   const [selected, setSelected] = useState<string>();
+  const [previewed, setPreviewed] = useState<string>();
+  const [draggedCard, setDraggedCard] = useState<{ cardId: string; x: number; y: number; position?: Position }>();
   const [intent, setIntent] = useState<Intent>('inspect');
   const [focused, setFocused] = useState<Position>();
   const [hovered, setHovered] = useState<Position>();
@@ -61,19 +73,44 @@ export function App() {
   const [deck, setDeck] = useState<string[]>(readDeck);
   const [deckFilter, setDeckFilter] = useState('全部');
   const [discardSelection, setDiscardSelection] = useState<string[]>([]);
+  const [dropPick, setDropPick] = useState<{ cardId: string; position: Position; direction?: Direction }>();
   const [preferences, setPreferences] = useState<Preferences>(readPreferences);
   const gridCoords = preferences.coordinates;
   const [opponentMode, setOpponentMode] = useState<OpponentMode>('local');
-  const [viewport, setViewport] = useState({ zoom: 1, x: 410, y: 410 });
-  const [effect, setEffect] = useState<BoardEffect>();
-  const [dragGhost, setDragGhost] = useState<{ id: string; x: number; y: number }>();
-  const touchDrag = useRef<{ id: string; x: number; y: number; dragging: boolean } | undefined>(undefined);
-  const ignoreClickUntil = useRef(0);
-  const latest = useRef({ game, page, opponentMode, panel, pending, intent });
-  latest.current = { game, page, opponentMode, panel, pending, intent };
+  const [viewport, setViewport] = useState({ zoom: 1, x: BOARD_W / 2, y: BOARD_H / 2 });
+  const [tapCard, setTapCard] = useState(false);
+  const latest = useRef({ game, page, opponentMode, panel, pending, intent, dropPick });
+  latest.current = { game, page, opponentMode, panel, pending, intent, dropPick };
   const computerTurn = opponentMode === 'computer' && game?.active === 'red' && game.phase !== 'over';
   const aiActions = useRef({ turn: 0, count: 0 });
+  const [hoveredUnit, setHoveredUnit] = useState<string>();
   const importInput = useRef<HTMLInputElement>(null);
+  const mapRef = useRef<HTMLElement | null>(null);
+  const handRef = useRef<HTMLDivElement | null>(null);
+  const handLayout = useRef<Map<string, DOMRect> | undefined>(undefined);
+  const pointerDrag = useRef<{ pointerId: number; cardId: string; startX: number; startY: number; dragging: boolean; element?: HTMLElement } | undefined>(undefined);
+
+  const lastAction = useRef<Action | undefined>(undefined);
+  useLayoutEffect(() => {
+    const previous = handLayout.current;
+    const root = handRef.current;
+    handLayout.current = undefined;
+    if (!previous || !root) return;
+    for (const element of root.querySelectorAll<HTMLElement>('[data-card-id]')) {
+      const before = previous.get(element.dataset.cardId ?? '');
+      if (!before) continue;
+      const after = element.getBoundingClientRect();
+      const dx = before.left - after.left, dy = before.top - after.top;
+      if (Math.abs(dx) + Math.abs(dy) > 1) {
+        // 回位动画期间禁用指针事件，避免正在归位的卡牌遮挡并拦截紧随其后的落点方向选择。
+        element.style.pointerEvents = 'none';
+        const animation = element.animate([{ translate: `${dx}px ${dy}px` }, { translate: '0 0' }], {
+          duration: 320, easing: 'cubic-bezier(.2,.8,.2,1)',
+        });
+        animation.onfinish = () => { element.style.pointerEvents = ''; };
+      }
+    }
+  }, [draggedCard?.cardId]);
   useEffect(() => { readSave().then(s => setCanResume(!!s)).catch(() => {}); }, []);
   useEffect(() => {
     if (!game) return;
@@ -96,7 +133,7 @@ export function App() {
       const current = latest.current;
       if (current.pending) setPending(undefined);
       else if (current.panel) setPanel(undefined);
-      else if (current.intent !== 'inspect') setIntent('inspect');
+      else if (current.dropPick || current.intent !== 'inspect') { setIntent('inspect'); setDropPick(undefined); setTapCard(false); }
       else if (current.page === 'battle') setPanel('pause');
       else if (current.page === 'deck') setPage('home');
     };
@@ -121,37 +158,37 @@ export function App() {
     }, active => { if (!active) background(); else gameAudio.pause(!!latest.current.panel); });
     return () => { cleanup(); document.removeEventListener('visibilitychange', visibility); window.removeEventListener('pagehide', background); };
   }, []);
+  // 悬停棋子为「粘性」情报：只有悬停到新的棋子才切换，移开不清空，保证右侧情报栏稳定可读
+  function handleHoverUnit(id?: string) {
+    if (draggedCard || !id) return;
+    setPreviewed(undefined);
+    setHoveredUnit(id);
+  }
   const view = useMemo(() => game ? getView(game, viewer) : undefined, [game, viewer]);
-  const selectedCard = selected ? view?.visibleCards[selected] : undefined;
+  const shown = selected ?? previewed;
+  const selectedCard = shown ? view?.visibleCards[shown] : undefined;
   const data = selectedCard ? catalog[selectedCard.definition] : undefined;
-  const unit = selected ? game?.units[selected] : undefined;
+  const unit = shown ? game?.units[shown] : undefined;
   const friendly = unit && unit.owner === viewer;
   const active = game?.active === viewer;
+  // 右侧情报栏目标：悬停的单位优先（与旧悬浮磁贴一致），其次选中单位，都没有则显示悬停的手牌
+  const selectedUnitObj = selected ? game?.units[selected] : undefined;
+  const infoUnitObj = (hoveredUnit ? game?.units[hoveredUnit] : undefined) ?? selectedUnitObj;
+  const infoUnitData = infoUnitObj && game ? definition(game, infoUnitObj.id) : undefined;
+  const infoUnitFriendly = infoUnitObj?.owner === viewer;
+  const infoCard = !infoUnitObj && previewed && !handoff ? view?.visibleCards[previewed] : undefined;
+  const infoCardData = infoCard ? catalog[infoCard.definition] : undefined;
   const onAction = (action: Action) => {
     if (!game) return;
     const result = applyAction(game, action);
     if (!result.ok) { gameAudio.play('error'); setToast(result.error); return; }
-    gameAudio.play(result.state.phase === 'over' ? 'victory' : action.type);
-    const fromUnit = 'unit' in action ? game.units[action.unit] : undefined;
-    const targetUnit = 'target' in action && action.target ? game.units[action.target] : undefined;
-    setEffect({ id: result.state.revision, type: action.type,
-      from: fromUnit ? { r: fromUnit.r, c: fromUnit.c } : undefined,
-      to: 'position' in action ? action.position : targetUnit ? { r: targetUnit.r, c: targetUnit.c } : undefined,
-      changes: Object.values(game.units).flatMap<BoardEffect['changes'][number]>(before => {
-        const after = result.state.units[before.id];
-        const scored = !after && result.state.cards[before.id].zone === 'removed';
-        const retreated = !after && action.type === 'retreat' && action.unit === before.id;
-        if (scored || retreated) return [{ ...(scored && action.type === 'move' && action.unit === before.id ? action.position : { r: before.r, c: before.c }), amount: 0, removed: true, label: scored ? '抵达 +1' : '撤退' }];
-        const amount = (after?.hp ?? 0) - before.hp;
-        return amount ? [{ r: before.r, c: before.c, amount, removed: !after }] : [];
-      }),
-    });
+    gameAudio.play(result.state.phase === 'over' ? 'victory' : action.type); setTapCard(false);
+    lastAction.current = action;
     setGame(result.state); setPending(undefined); setDiscardSelection([]); setIntent('inspect');
     if (result.state.active !== game.active && result.state.phase !== 'over') {
-      if (opponentMode === 'local') setHandoff(result.state.active);
-      setSelected(undefined); setFocused(undefined);
+      if (opponentMode === 'local') setHandoff(result.state.active); setSelected(undefined); setFocused(undefined); setPreviewed(undefined); setDropPick(undefined);
     }
-    if (selected && result.state.cards[selected]?.zone !== 'board') setSelected(undefined);
+    if (selected && result.state.cards[selected]?.zone !== 'board') { setSelected(undefined); setPreviewed(undefined); }
   };
   useEffect(() => {
     if (!game || !computerTurn || page !== 'battle' || panel || pending || handoff) return;
@@ -175,21 +212,15 @@ export function App() {
     const seed = querySeed !== null && Number.isSafeInteger(Number(querySeed)) ? Number(querySeed) : Date.now();
     const next = createGame(mode, mode === 'demo' ? 42 : seed, mode === 'demo' ? undefined : { blue: deck, red: deck });
     setGame(next); setOpponentMode(opponent); setViewer('blue'); setPage('battle'); setSelected(undefined); setIntent('inspect'); setPanel(undefined); setHandoff(undefined);
-    setViewport({ zoom: 1, x: 410, y: 410 }); setEffect(undefined); setPending(undefined);
+    setViewport({ zoom: 1, x: BOARD_W / 2, y: BOARD_H / 2 }); lastAction.current = undefined; setPreviewed(undefined); setHoveredUnit(undefined); setDropPick(undefined); setDraggedCard(undefined); setTapCard(false); releaseDrag(); setPending(undefined);
     gameAudio.play('deploy');
   }
   async function resume() {
     try { const session = await readSession(); if (!session) return setToast('没有可继续的本地对局'); const saved = session.game;
       setGame(saved); setOpponentMode(session.mode); setPage('battle'); setViewer(session.mode === 'computer' ? 'blue' : saved.active); setHandoff(saved.phase === 'over' || session.mode === 'computer' ? undefined : saved.active);
       setSelected(undefined); setPanel(undefined); setPending(undefined); setIntent('inspect');
-      setEffect(undefined); setViewport({ zoom: 1, x: 410, y: 410 });
+      lastAction.current = undefined; setPreviewed(undefined); setHoveredUnit(undefined); setDropPick(undefined); setDraggedCard(undefined); setTapCard(false); releaseDrag(); setViewport({ zoom: 1, x: BOARD_W / 2, y: BOARD_H / 2 });
     } catch (e) { setToast(e instanceof Error ? e.message : '存档读取失败'); }
-  }
-  function chooseCard(card: CardInstance) {
-    if (!active || !game || game.phase !== 'action') return;
-    setSelected(card.id); setFocused(undefined);
-    gameAudio.play('select');
-    const d = catalog[card.definition]; setIntent(d.kind === 'operator' ? 'deploy' : 'command');
   }
   function requestCommand(card: CardInstance, target?: string) {
     const d = catalog[card.definition];
@@ -206,69 +237,138 @@ export function App() {
         description: `${data!.name} → ${definition(game, target.id).name}。预计${intent === 'attack' ? '普通伤害' : '恢复生命'} ${amount}，费用 ${actionCost(game, unit, intent === 'heal')}。` });
       return;
     }
-    setSelected(target.id); setIntent('inspect'); setFocused({ r: target.r, c: target.c });
+    setSelected(target.id); setHoveredUnit(target.id); setIntent('inspect'); gameAudio.play('select'); setFocused({ r: target.r, c: target.c });
   }
   function cellClick(p: Position) {
     if (!game || handoff) return;
-    if (intent === 'deploy' && selectedCard) {
-      setPending({ action: { type: 'deploy', card: selectedCard.id, position: p, direction: game.active === 'blue' ? 0 : 2 },
-        title: '确认部署', description: `部署 ${data!.name}，费用 ${selectedCard.cost}。本回合部署 ${game.players[game.active].deployed}/2；刚部署的干员本回合不能主动行动。`, direction: true }); return;
+    if (dropPick) {
+      // 拖拽流程：点击 5 格中的箭头格即按该方向部署
+      const dr = p.r - dropPick.position.r, dc = p.c - dropPick.position.c;
+      const dir: number = dr === -1 && dc === 0 ? 0 : dr === 0 && dc === 1 ? 1 : dr === 1 && dc === 0 ? 2 : dr === 0 && dc === -1 ? 3 : -1;
+      setDropPick(undefined);
+      if (dir >= 0) onAction({ type: 'deploy', card: dropPick.cardId, position: dropPick.position, direction: dir as Direction });
+      else setToast('点击箭头格选择部署朝向，或右键取消');
+      return;
     }
+    if (tapCard && intent === 'deploy' && selectedCard) {
+      setPending({ action: { type: 'deploy', card: selectedCard.id, position: p, direction: viewer === 'blue' ? 0 : 2 }, title: '确认部署', description: '选择朝向后部署。部署当回合不能移动、攻击或治疗。', direction: true }); return;
+    }
+    if (tapCard && intent === 'command' && selectedCard && data?.target === 'global') { requestCommand(selectedCard); return; }
     if (intent === 'move' && unit) {
       setPending({ action: { type: 'move', unit: unit.id, position: p, direction: unit.direction }, title: '确认移动与朝向',
         description: `移动费用 ${moveCost(game, unit, p)}。若有效抵达敌方目标点，得分后该干员本局永久移除，不返还费用。`, direction: true }); return;
     }
     const options = unitsAt(game, p).filter(u =>
-      intent === 'attack' ? u.owner !== viewer : intent === 'heal' ? u.owner === viewer :
-        intent === 'command' ? data?.target === 'ally' ? u.owner === viewer : u.owner !== viewer : true);
+      intent === 'attack' ? u.owner !== viewer && !u.smoke : intent === 'heal' ? u.owner === viewer :
+        intent === 'command' ? data?.target === 'ally' ? u.owner === viewer : u.owner !== viewer && !u.smoke : true);
     setFocused(p);
     if (options.length === 1) chooseUnit(options[0]);
-    else if (options.length > 1) setToast('此格有多名干员，请在右侧队列中选择');
+    else if (options.length > 1) setToast('此格有多名干员，请在队列面板中选择');
     else if (intent !== 'inspect') setToast('此区块没有对应的目标');
     else setSelected(undefined);
   }
-  function dropOnMap(e: React.DragEvent<HTMLElement>) {
-    e.preventDefault();
-    dropCardAt(e.dataTransfer.getData('text/plain'), e.clientX, e.clientY);
-  }
-  function dropCardAt(id: string, clientX: number, clientY: number) {
+  function dropCardAt(id: string, x: number, y: number) {
     if (!game || !active || game.phase !== 'action') return;
+    setTapCard(false);
     const card = view?.visibleCards[id];
     if (!card || card.owner !== viewer || card.zone !== 'hand') return;
-    const canvas = document.querySelector('.map-section canvas'); if (!canvas) return;
+    const canvas = mapRef.current?.querySelector('canvas'); if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) { setToast('拖到棋盘上的目标区块即可使用'); return; }
-    const worldX = viewport.x + ((clientX - rect.left) * 820 / rect.width - 410) / viewport.zoom;
-    const worldY = viewport.y + ((clientY - rect.top) * 820 / rect.height - 410) / viewport.zoom;
-    const p = displayPosition({ r: Math.floor((worldY - 50) / 80) + 1, c: Math.floor((worldX - 50) / 80) + 1 }, viewer);
     const d = catalog[card.definition];
-    setSelected(id);
+    setDropPick(undefined);
     if (d.kind === 'operator') {
-      setIntent('deploy'); setPending({ action: { type: 'deploy', card: id, position: p, direction: viewer === 'blue' ? 0 : 2 },
-        title: '确认部署', description: `部署 ${d.name}，费用 ${card.cost}。部署当回合不能主动移动或攻击。`, direction: true });
-    } else if (d.target === 'global') requestCommand(card);
-    else {
-      setIntent('command'); setFocused(p);
-      const targets = unitsAt(game, p).filter(u => d.target === 'ally' ? u.owner === viewer : u.owner !== viewer);
+      const p = screenToBoard(x, y, rect, viewer, viewport);
+      if (!p) return;
+      // 拖拽部署：跳过确认弹窗，直接进入 5 格方向选择
+      if (game.players[viewer].deployed >= 2) { setToast('本回合已部署两次'); return; }
+      if (card.cost > game.players[viewer].cp) { setToast('指挥点不足，无法部署'); return; }
+      if (!isDeployment(viewer, p) || !canEnter(game, p, viewer)) { setToast('只能部署在己方部署区的空余格子'); return; }
+      setSelected(id); setIntent('deploy'); setDropPick({ cardId: id, position: p });
+    } else if (d.target === 'global') {
+      // 全局指令（draw/cap）无需精确落点，落在画布内即可触发
+      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return;
+      requestCommand(card);
+    } else {
+      const p = screenToBoard(x, y, rect, viewer, viewport);
+      if (!p) return;
+      const targets = unitsAt(game, p).filter(u => d.target === 'ally' ? u.owner === viewer : u.owner !== viewer && !u.smoke);
+      if (targets.length === 0) { setToast('请将指令拖向合法的场上干员'); return; }
+      setSelected(id); setIntent('command'); setFocused(p);
       if (targets.length === 1) requestCommand(card, targets[0].id);
-      else setToast(targets.length ? '此格有多名目标，请从右侧队列选择' : '请将指令拖向合法的场上干员');
+      else setToast('此格有多名目标，请在队列面板中选择');
     }
   }
-  function beginTouchDrag(e: React.PointerEvent<HTMLButtonElement>, card: CardInstance) {
-    if (e.pointerType !== 'touch' || !active || game?.phase !== 'action') return;
-    touchDrag.current = { id: card.id, x: e.clientX, y: e.clientY, dragging: false };
+  function captureHandLayout() {
+    const root = handRef.current;
+    if (!root) return;
+    handLayout.current = new Map(Array.from(root.querySelectorAll<HTMLElement>('[data-card-id]'),
+      element => [element.dataset.cardId ?? '', element.getBoundingClientRect()]));
+  }
+  function mapPositionAt(x: number, y: number): Position | undefined {
+    const canvas = mapRef.current?.querySelector('canvas');
+    if (!canvas) return;
+    return screenToBoard(x, y, canvas.getBoundingClientRect(), viewer, viewport);
+  }
+  function startCardDrag(card: CardInstance, e: React.PointerEvent<HTMLButtonElement>) {
+    if (!active || !game || game.phase !== 'action' || e.button !== 0) return;
+    setPreviewed(undefined); setHoveredUnit(undefined);
+    pointerDrag.current = { pointerId: e.pointerId, cardId: card.id, startX: e.clientX, startY: e.clientY, dragging: false, element: e.currentTarget };
     e.currentTarget.setPointerCapture(e.pointerId);
   }
-  function moveTouchDrag(e: React.PointerEvent<HTMLButtonElement>) {
-    const drag = touchDrag.current; if (!drag) return;
-    if (!drag.dragging && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 10) {
-      drag.dragging = true; const card = view?.visibleCards[drag.id]; if (card) chooseCard(card);
+  function releaseDrag() {
+    const drag = pointerDrag.current;
+    if (drag?.element && drag.element.hasPointerCapture(drag.pointerId)) {
+      try { drag.element.releasePointerCapture(drag.pointerId); } catch { /* noop */ }
     }
-    if (drag.dragging) { e.preventDefault(); setDragGhost({ id: drag.id, x: e.clientX, y: e.clientY }); }
+    pointerDrag.current = undefined;
   }
-  function endTouchDrag(e: React.PointerEvent<HTMLButtonElement>) {
-    const drag = touchDrag.current; touchDrag.current = undefined; setDragGhost(undefined);
-    if (drag?.dragging) { ignoreClickUntil.current = Date.now() + 600; dropCardAt(drag.id, e.clientX, e.clientY); }
+  function moveCardDrag(card: CardInstance, e: React.PointerEvent<HTMLButtonElement>) {
+    const drag = pointerDrag.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    if (!drag.dragging && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 7) return;
+    if (!drag.dragging) {
+      drag.dragging = true;
+      captureHandLayout();
+    }
+    const position = mapPositionAt(e.clientX, e.clientY);
+    setDraggedCard({ cardId: card.id, x: e.clientX, y: e.clientY, position: position && canDropCard(card, position) ? position : undefined });
+  }
+  function endCardDrag(e: React.PointerEvent<HTMLButtonElement>) {
+    const drag = pointerDrag.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    pointerDrag.current = undefined;
+    // 显式释放指针捕获：pointerup 处理期间 releasePointerCapture 在部分浏览器环境下会被忽略，
+    // 这里同步 + 宏任务兜底各释放一次，避免下一次指针交互（落点方向选择）仍被手牌按钮捕获。
+    const el = drag.element, pid = drag.pointerId;
+    if (el?.hasPointerCapture(pid)) { try { el.releasePointerCapture(pid); } catch { /* noop */ } }
+    setTimeout(() => { if (el?.hasPointerCapture(pid)) { try { el.releasePointerCapture(pid); } catch { /* noop */ } } }, 0);
+    if (!drag.dragging) {
+      if (e.pointerType === 'touch') {
+        const card = view?.visibleCards[drag.cardId];
+        if (card) { setSelected(card.id); setPreviewed(card.id); setHoveredUnit(undefined); setTapCard(true); setIntent(catalog[card.definition].kind === 'operator' ? 'deploy' : 'command'); gameAudio.play('select'); }
+      }
+      return;
+    }
+    e.preventDefault();
+    captureHandLayout();
+    setDraggedCard(undefined);
+    dropCardAt(drag.cardId, e.clientX, e.clientY);
+  }
+  function cancelCardDrag(e: React.PointerEvent<HTMLButtonElement>) {
+    if (pointerDrag.current?.pointerId !== e.pointerId) return;
+    releaseDrag();
+    setDraggedCard(undefined);
+  }
+  function canDropCard(card: CardInstance, position: Position) {
+    if (!game || !view) return false;
+    const definition = catalog[card.definition];
+    if (definition.kind === 'operator') {
+      return game.players[viewer].deployed < 2 && card.cost <= game.players[viewer].cp &&
+        isDeployment(viewer, position) &&
+        canEnter(game, position, viewer);
+    }
+    return definition.target === 'global' || unitsAt(game, position).some(target =>
+      definition.target === 'ally' ? target.owner === viewer : target.owner !== viewer && !target.smoke);
   }
   const highlighted = useMemo(() => {
     if (!game || !active || game.phase !== 'action') return [];
@@ -283,10 +383,12 @@ export function App() {
   }, [game, active, intent, selectedCard, unit, viewer, data]);
   const boardModel = useMemo<BoardModel | undefined>(() => game ? ({ viewer, active: game.active, turn: game.turn,
     units: Object.values(game.units).map(u => ({ ...u, data: definition(game, u.id) })), selected,
-    viewport, effect: preferences.effects ? effect : undefined,
-    highlights: highlighted, focused: hovered ?? focused, kind: intent === 'command' ? `command-${data?.target}` : intent,
+    revision: game.revision, action: lastAction.current, viewport, effects: preferences.effects, paused: !!panel || !!handoff,
+    dropPick: dropPick?.position, dropDirection: dropPick?.direction,
+    dropHover: draggedCard?.position,
+    highlights: highlighted, focused: hovered ?? focused,  kind: intent === 'command' ? `command-${data?.target}` : intent,
     costs: intent === 'move' && unit ? Object.fromEntries(highlighted.map(p => [`${p.r}:${p.c}`, moveCost(game, unit, p)])) : {} }) : undefined,
-    [game, viewer, selected, highlighted, hovered, focused, intent, unit, data, viewport, effect, preferences.effects]);
+    [game, viewer, selected, highlighted, hovered, focused, intent, unit, data, dropPick, draggedCard, viewport, preferences.effects, panel, handoff]);
   const pendingResult = useMemo(() => game && pending ? applyAction(game, pending.action) : undefined, [game, pending]);
   async function exportGame() {
     if (!game) return;
@@ -312,10 +414,10 @@ export function App() {
     <h3>移动与战斗</h3><p>每名干员每己方回合移动一次。刚部署不能主动行动。先锋相邻移动免费，十字两格 3 点；近卫与特种 3，重装 1，其余 2。主动近战 1、远程 2，反击免费且绝不连锁。</p>
     <h3>同格与技能</h3><p>每格每方最多三人；敌方能阻挡队首决定准入容量。双方同格时自动交战，存活即对峙，下回合继续。技能在双方每回合开始充能。普通技能攻击费用倍增；弹药技能每次 +1 并耗弹。</p>
     <h3>状态与元素</h3><p>寒冷一层 +1、二层 +3，三层冻结；每个全局回合结束寒冷 −1。冻结仍阻挡。元素基础每次 1 点，合计九次按最多类型爆发；之后两回合不累计。烟雾阻止敌方指向，主动移动或攻击后解除。</p>
-    <h3>当前版本</h3><p>提供单人训练 AI、本机轮流对局和预设演练。卡牌与原创矢量插画为测试内容；联机和反制卡响应窗口尚未开放。灼燃保留“再次爆发变 3 点”，免疫期间基础元素仍为 1。双方各二十回合后依次比得分、指挥点上限。</p>
+    <h3>原型边界</h3><p>当前卡牌与原创矢量插画为测试内容。提供训练 AI、本机轮流对局和预设演练；联机和反制卡响应窗口尚未开放。灼燃保留“再次爆发变 3 点”，免疫期间基础元素仍为 1。双方各二十回合后依次比得分、指挥点上限。</p>
   </div>;
 
-  return <div className={`app ${viewer} page-${page} ${preferences.effects ? '' : 'reduced-effects'}`} onContextMenu={e => { e.preventDefault(); setPending(undefined); setIntent('inspect'); }}>
+  return   <div className={`app ${viewer} page-${page} ${preferences.effects ? '' : 'reduced-effects'}`} onContextMenu={e => { e.preventDefault(); setPending(undefined); setIntent('inspect'); setSelected(undefined); setDropPick(undefined); setDraggedCard(undefined); releaseDrag(); }}>
     <header className="topbar"><button className="brand" onClick={() => { setPage('home'); setPanel(undefined); }}><Mark small /><span>RE:CONNECTION<small>明日方舟 — 再连接</small></span></button>
       <span className="build-badge"><i /> {platformName} <b>0.3</b></span>
       <nav><button onClick={() => setPanel('rules')}>规则手册</button><button onClick={() => setPanel('settings')}>设置</button>
@@ -324,23 +426,65 @@ export function App() {
         {page === 'battle' && <button className="pause-button" aria-label="暂停游戏" onClick={() => setPanel('pause')}>Ⅱ</button>}</nav></header>
 
     {page === 'home' && <main className="home">
-      <div className="hero-copy"><span className="eyebrow">ARKNIGHTS / RE:CONNECTION</span>
-        <h1>再连接<span>战术卡牌 · 重建阵线</span></h1>
-        <p>将每一次部署，变成突破防线的可能。<br />在九乘九的战场上，用卡牌构筑你的战术。</p>
+      <div className="hero-copy">
+        <span className="eyebrow">ARKNIGHTS / RE:CONNECTION</span>
+        <h1>再连接<span>战术牌桌</span></h1>
+        <p className="hero-description">将每一次部署，变成突破防线的可能。<br />在七乘九的战场上，用卡牌构筑你的战术。</p>
         <button className="training-action primary" onClick={() => start('local', 'computer')}><span><small>SOLO TRAINING</small>单人训练</span><b>→</b></button>
-        <div className="hero-actions"><button className="secondary" onClick={() => start('local')}>开始本机对局 <span>↗</span></button>
-          <button className="secondary" onClick={() => start('demo')}>进入战术演练 <span>→</span></button></div>
-        <div className="hero-links"><button onClick={() => setPage('deck')}>配置测试牌组 · {deck.length}/30 →</button>
-          {canResume && <button onClick={resume}>继续已保存对局 →</button>}
-          {game && <button onClick={() => setPage('battle')}>返回当前对局 →</button>}</div>
-        <div className="prototype-note"><span>FIELD MANUAL · 03</span><p>单人训练 / 本机双人 · 9×9 战场<br />点选或拖动卡牌，放大地图后可拖动查看。</p></div>
+        <div className="hero-actions">
+          <button className="primary" onClick={() => start('local')}>
+            <span className="btn-text">开始本机对局</span>
+            <span className="btn-icon">↗</span>
+          </button>
+          <button className="secondary" onClick={() => start('demo')}>
+            <span className="btn-text">进入战术演练</span>
+            <span className="btn-icon">→</span>
+          </button>
+        </div>
+        <div className="hero-links">
+          <button className="link-button" onClick={() => setPage('deck')}>
+            配置测试牌组 · {deck.length}/30
+            <span className="link-arrow">→</span>
+          </button>
+          {canResume && <button className="link-button" onClick={resume}>继续已保存对局 →</button>}
+          {game && <button className="link-button" onClick={() => setPage('battle')}>返回当前对局 →</button>}
+        </div>
+        <div className="prototype-note">
+          <span className="note-badge">OPERATIONS · 02</span>
+          <p>单人训练 / 本机双人 · 7×9 战场 · 30 张构筑<br />先进入战术演练，熟悉部署与突破防线。</p>
+        </div>
       </div>
-      <div className="hero-visual"><div className="war-dossier"><span>RHODES ISLAND / OPERATIONS DIVISION</span><h2>行动部署图</h2>
-        <div className="hero-grid">{Array.from({ length: 81 }, (_, i) => <i key={i} className={[13, 22, 31, 40, 49, 58, 67].includes(i) ? 'route' : ''} />)}</div><small>机密 · 作战规划 / 09 × 09</small></div>
-        <div className="cover-cards">{['v1', 'g1', 'd1'].map(id => <div className="cover-card" key={id}><span>{catalog[id].profession}<b>{catalog[id].cost}</b></span><CardArt data={catalog[id]} large /><h3>{catalog[id].name}</h3><div><b>{catalog[id].power}</b><Mark small /><b>{catalog[id].hp}</b></div></div>)}</div>
-        <div className="hero-label bottom"><b>3</b><span>突破防线<br />重新建立连接</span></div>
+      <div className="hero-visual">
+        <div className="war-dossier">
+          <span className="dossier-header">RHODES ISLAND / OPERATIONS DIVISION</span>
+          <h2>行动部署图</h2>
+          <div className="hero-grid">{Array.from({ length: 63 }, (_, i) => <i key={i} className={[10, 17, 24, 31, 38, 45, 52].includes(i) ? 'route' : ''} />)}</div>
+          <small className="grid-label">机密 · 作战规划 / 07 × 09</small>
+        </div>
+        <div className="cover-cards">
+          {['v1', 'g1', 'd1'].map(id => (
+            <div className="cover-card" key={id}>
+              <span className="card-profession">{catalog[id].profession}<b className="card-cost">{catalog[id].cost}</b></span>
+              <CardArt data={catalog[id]} large />
+              <h3 className="card-name">{catalog[id].name}</h3>
+              <div className="card-stats">
+                <b className="card-power">{catalog[id].power}</b>
+                <Mark small />
+                <b className="card-hp">{catalog[id].hp}</b>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="hero-label bottom">
+          <b className="label-number">3</b>
+          <span className="label-text">突破防线<br />重新建立连接</span>
+        </div>
       </div>
-      <div className="home-bottom"><span>01 / 先行部署</span><span>02 / 突破防线</span><span>03 / 抵达目标</span></div>
+      <div className="home-bottom">
+        <span className="step-indicator"><span className="step-number">01</span> / 先行部署</span>
+        <span className="step-indicator"><span className="step-number">02</span> / 突破防线</span>
+        <span className="step-indicator"><span className="step-number">03</span> / 抵达目标</span>
+      </div>
     </main>}
 
     {page === 'deck' && <main className="deck-builder"><div className="page-heading"><div><span className="eyebrow">DECK PREPARATION</span><h1>测试牌组配置</h1><p>双方使用同一套所选测试牌组，各自独立洗牌。卡牌均为规则验证内容。</p></div>
@@ -355,91 +499,101 @@ export function App() {
             <span>{deck.filter(id => id === d.id).length}</span><button onClick={() => changeDeck(d.id, 1)} aria-label={`加入${d.name}`}>+</button></div></article>)}</div>
     </main>}
 
-    {page === 'battle' && game && view && boardModel && <main className={`battle ${computerTurn ? 'computer-turn' : ''}`} inert={!!handoff || !!panel}>
-      <div className="battle-heading"><div><span className="eyebrow">TACTICAL OPERATION / {game.mode === 'demo' ? '预设演练' : '本机双人'}</span>
-        <h1>再连接作战 <span>{opponentMode === 'computer' ? '单人训练 / 蓝方指挥官' : '测试地图 01'}</span></h1></div><div className="round-info"><span>全局回合</span><b>{String(game.turn).padStart(2, '0')}<small>/40</small></b><i /> <span>{sideName(viewer)}视角</span></div></div>
-      <section className="opponent-rail" aria-label="敌方牌区">
-        <Resource player={view.players[other(viewer)]} enemy />
-        <button className="pile deck" title="敌方抽牌堆内容隐藏" onClick={() => setToast('敌方抽牌堆仅公开剩余张数')}><Mark small /><b>{view.players[other(viewer)].deckCount}</b><span>抽牌堆</span></button>
-        <div className="enemy-hand"><span className="eyebrow">敌方手牌 / {view.players[other(viewer)].handCount}</span><div>{Array.from({ length: view.players[other(viewer)].handCount }, (_, i) => <div className="card-back" key={i}><Mark small /></div>)}</div></div>
-        <button className="pile discard" onClick={() => { setPile({ side: other(viewer), zone: 'discard' }); setPanel('pile'); }}><span className="pile-glyph">▤</span><b>{view.players[other(viewer)].discard.length}</b><span>弃牌堆</span></button>
-      </section>
-      <div className="operation-layout">
-        <aside className="operation-left">
-          <div className="section-label">回合信标 <span>TURN</span></div>
-          <div className="turn-lamps"><div className={!active ? 'lit enemy' : 'enemy'}><i className="triangle up" /><span>敌方回合</span></div><div className={active ? 'lit' : ''}><i className="triangle down" /><span>我方回合</span></div></div>
-          <div className="score-panel"><span className="section-label">抵达进度 <span>GOAL</span></span>
-            {[viewer, other(viewer)].map(side => <div className={`score-row ${side !== viewer ? 'enemy' : ''}`} key={side}><span>{side === viewer ? '我方' : '敌方'}</span><div>{[0, 1, 2].map(i => <i key={i} className={i < game.players[side].score ? 'scored' : ''} />)}</div><b>{game.players[side].score}/3</b></div>)}
-            <button onClick={() => { setPile({ side: viewer, zone: 'removed' }); setPanel('pile'); }}>查看永久移除 →</button></div>
-          <div className="mission-info"><span className="eyebrow">作战目标</span><p>让三名干员抵达<br /><b>敌方目标点</b></p><small>抵达即永久移出本局</small></div>
-          <div className="action-quota"><span>本回合部署</span><b>{game.players[game.active].deployed}<small>/2</small></b></div>
-          <div className="board-key"><span><i className="friendly-dot" /> 我方部署区</span><span><i className="enemy-dot" /> 敌方部署区</span></div>
-        </aside>
-        <section className="map-section" onDragOver={e => e.preventDefault()} onDrop={dropOnMap}><div className="map-topline"><span>战场网格 · 9 × 9</span><span>{hovered && gridCoords ? `R${displayPosition(hovered, viewer).r}C${displayPosition(hovered, viewer).c}` : '选择卡牌或干员'}</span></div>
-          <Board model={boardModel} onCell={cellClick} onHover={setHovered} onViewport={setViewport} />
-          <div className="map-tools"><button aria-label="放大地图" disabled={viewport.zoom >= 2} onClick={() => setViewport(v => ({ ...v, zoom: Math.min(2, v.zoom + .5) }))}>＋</button><button aria-label="还原地图" onClick={() => setViewport({ zoom: 1, x: 410, y: 410 })}>{Math.round(viewport.zoom * 100)}%</button></div>
-          <div className="map-bottomline"><span>{intent === 'deploy' ? '选择部署区与朝向' : intent === 'move' ? '选择落点与朝向' : intent === 'attack' ? '选择敌方干员' : intent === 'heal' ? '选择受伤的己方干员' : intent === 'command' ? '选择指令目标' : '左键选择 · 右键取消 · Esc 返回'}</span>
-            {intent !== 'inspect' && <button onClick={() => setIntent('inspect')}>取消选择 ×</button>}</div></section>
-        <aside className={`operation-right ${unit ? 'unit-selected' : ''}`}>
-          <div className="section-label">干员档案 <span>FIELD DOSSIER</span></div>
-          <div className="detail-scroll">
-            {data && selectedCard ? <>
-              <div className="detail-title"><span>{data.profession ?? `${data.grade} 级指令`} <i>测试卡</i></span><h2>{data.name}</h2><p>{data.description}</p></div>
-              {data.kind === 'operator' ? <>
-                <div className="detail-art"><CardArt data={data} large /><span>{professionShort[data.profession!]}<small>OPERATOR</small></span></div>
-                <div className="stats"><div><span>生命</span><b>{unit?.hp ?? data.hp}<small>/{data.hp}</small></b></div><div><span>{data.profession === '医疗' ? '治疗' : data.damage === 'arts' ? '法伤' : data.damage === 'true' ? '真伤' : '物伤'}</span><b>{data.power}</b></div>
-                  <div><span>物抗 / 法抗</span><b>{data.armor}<small> / {data.resist}</small></b></div><div><span>阻挡</span><b>{data.block}</b></div></div>
-                <div className="cost-detail"><span>基础 / 当前部署费</span><b>{data.cost} / {selectedCard.cost} ◇</b></div>
-                {unit && <>
-                  <div className="status-tags">{unit.deployed === game.turn && <span>部署休整</span>}{unit.moved && <span>本回合已移动</span>}{blocked(game, unit) && <span>被阻挡</span>}
-                    {frozen(game, unit) && <span>冻结至全局 {unit.frozenUntil} 回合结束</span>}{unit.cold > 0 && <span>寒冷 {unit.cold} 层</span>}{unit.smoke && <span>烟雾</span>}{unit.nerve && <span>神经待发</span>}
-                    {unit.immuneUntil >= game.turn && <span>元素累计免疫</span>}</div>
-                  <div className="skill-box"><div><b>{data.skill!.name}</b><span>{unit.skillActive ? data.skill!.type === 'ammo' ? `弹药 ${unit.ammo}` : '技能生效中' : `${unit.charge}/${data.skill!.turns + unit.extraCharge}`}</span></div>
-                    <div className="charge-line"><i style={{ width: `${unit.skillActive ? 100 : 100 * unit.charge / (data.skill!.turns + unit.extraCharge)}%` }} /></div>
-                    <small>{data.skill!.type === 'ammo' ? '弹药型 · 后续费用每次 +1' : '普通型 · 后续费用每次 ×2'}{unit.skillActive && ` · 已行动 ${unit.skillK} 次`}</small></div>
-                  <div className="element-detail"><span>元素累计 {Object.values(unit.elements).reduce((a, b) => a + b, 0)}/9</span><div>{(['burn', 'nerve', 'decay'] as const).map(e => <small key={e}>{elementName[e]} {unit.elements[e]}</small>)}</div></div>
-                </>}
-                {!unit && <p className="hint">从手牌选择干员后，点击地图中高亮的我方部署格。</p>}
-              </> : <>
-                <CardArt data={data} large /><div className="cost-detail"><span>基础 / 当前使用费</span><b>{data.cost} / {selectedCard.cost} ◇</b></div>
-                {data.target === 'global' ? <button className="primary full" onClick={() => requestCommand(selectedCard)}>使用此指令</button> : <p className="hint">选择高亮的{data.target === 'ally' ? '己方' : '敌方'}干员；也可以将卡牌直接拖向地图。</p>}
-              </>}
-            </> : <div className="detail-empty"><Mark /><h3>等待战术指令</h3><p>选择手牌以部署干员，<br />选择地图单位查看作战信息。</p><span>SELECT AN OPERATOR</span></div>}
-            {focused && unitsAt(game, focused).length > 0 && <div className="cell-queue"><span className="eyebrow">当前区块队列</span>{unitsAt(game, focused).map((u, i) => <button key={u.id} onClick={() => chooseUnit(u)}><i className={u.owner === viewer ? 'friendly-dot' : 'enemy-dot'} /><span>{definition(game, u.id).name}</span><small>{u.hp} HP</small><b>#{i + 1}</b></button>)}</div>}
+    {page === 'battle' && game && view && boardModel && <main className="battle" inert={!!handoff || !!panel}>
+      <aside className="side-panel">
+        <div className="battle-heading"><div><span className="eyebrow">TACTICAL OPERATION / {game.mode === 'demo' ? '预设演练' : '本机双人'}</span>
+          <h1>再连接作战 <span>{opponentMode === 'computer' ? '单人训练 / 蓝方指挥官' : '测试地图 01'}</span></h1></div><div className="round-info"><span>全局回合</span><b>{String(game.turn).padStart(2, '0')}<small>/40</small></b><i /> <span>{sideName(viewer)}视角</span></div></div>
+        <section className="opponent-rail" aria-label="对手牌区">
+          <Resource player={view.players[other(viewer)]} enemy />
+          <div className="enemy-hand"><span className="eyebrow">手牌 / {view.players[other(viewer)].handCount}</span><div>{Array.from({ length: view.players[other(viewer)].handCount }, (_, i) => <div className="card-back" key={i}><Mark small /></div>)}</div></div>
+          <div className="side-piles">
+            <button className="pile deck" title="抽牌堆内容隐藏" onClick={() => setToast('抽牌堆仅公开剩余张数')}><Mark small /><b>{view.players[other(viewer)].deckCount}</b><span>抽牌堆</span></button>
+            <button className="pile discard" onClick={() => { setPile({ side: other(viewer), zone: 'discard' }); setPanel('pile'); }}><span className="pile-glyph">▤</span><b>{view.players[other(viewer)].discard.length}</b><span>弃牌堆</span></button>
           </div>
-          {unit && data && friendly && active && <div className="operator-actions">
-            <button className={intent === 'move' ? 'active' : ''} onClick={() => setIntent('move')}>移动 <span>{unit.moved ? '已使用' : '选择范围'}</span></button>
-            <button className={intent === (data.profession === '医疗' ? 'heal' : 'attack') ? 'active' : ''} onClick={() => setIntent(data.profession === '医疗' ? 'heal' : 'attack')}>{data.profession === '医疗' ? '治疗' : '攻击'}<span>{actionCost(game, unit, data.profession === '医疗')} ◇</span></button>
-            <button onClick={() => onAction({ type: unit.skillActive ? 'closeSkill' : 'skill', unit: unit.id })}>{unit.skillActive ? '关闭技能' : '开启技能'}<span>{unit.skillActive ? '进入回转' : '检查充能'}</span></button>
-            <button className="retreat" onClick={() => setPending({ action: { type: 'retreat', unit: unit.id }, title: '撤退干员', description: `「${data.name}」洗入弃牌堆，后续部署费 +5，不回复指挥点；撤退不限次数。` })}>撤退 <span>后续费 +5</span></button>
-          </div>}
-          <button className="end-turn" disabled={!active || game.phase !== 'action'} onClick={() => onAction({ type: 'end' })}>{computerTurn ? '对手行动中' : '结束回合'} <span>{computerTurn ? '···' : '→'}</span></button>
-        </aside>
-      </div>
-      <section className="friendly-rail" aria-label="我方牌区">
-        <Resource player={view.players[viewer]} />
-        <button className="pile discard" onClick={() => { setPile({ side: viewer, zone: 'discard' }); setPanel('pile'); }}><span className="pile-glyph">▤</span><b>{view.players[viewer].discard.length}</b><span>弃牌堆</span></button>
-        <div className="hand-area"><div className="hand-label"><span>我方手牌 <b>{view.players[viewer].handCount}/8</b></span><span>{active ? '选择或拖动卡牌' : '等待回合交接'}</span></div>
-          <div className="hand-cards">{handoff ? Array.from({ length: view.players[viewer].handCount }, (_, i) => <div className="card-back" key={i}><Mark small /></div>) : view.players[viewer].hand?.map((card, index, cards) => {
-            const d = catalog[card.definition]; const playable = active && game.phase === 'action' && card.cost <= game.players[viewer].cp && (d.kind === 'command' || game.players[viewer].deployed < 2);
-            return <button className={`hand-card ${selected === card.id ? 'selected' : ''} ${d.kind === 'command' ? 'command' : ''} ${playable ? 'playable' : 'unaffordable'}`} key={card.id}
-              style={{ '--fan': `${(index - (cards.length - 1) / 2) * 2.4}deg`, '--fan-lift': `${Math.abs(index - (cards.length - 1) / 2) * 2}px` } as React.CSSProperties}
-              data-testid={`card-${card.definition}`} aria-label={`${d.name}，${card.cost}费`} onClick={() => { if (Date.now() > ignoreClickUntil.current) chooseCard(card); }}
-              onPointerDown={e => beginTouchDrag(e, card)} onPointerMove={moveTouchDrag} onPointerUp={endTouchDrag} onPointerCancel={() => { touchDrag.current = undefined; setDragGhost(undefined); }}
-              draggable={active && game.phase === 'action'} onDragStart={e => { chooseCard(card); e.dataTransfer.setData('text/plain', card.id); }}>
-              <div className="card-top"><span>{d.profession ?? `${d.grade} 指令`}</span><b className={card.cost > d.cost ? 'increased' : ''}>◇{card.cost}</b></div>
-              <CardArt data={d} /><div className="card-bottom"><strong>{d.name}</strong><span>{d.kind === 'operator' ? `${d.mode === 'melee' ? '近战' : '远程'} · ${d.profession === '医疗' ? '医疗' : d.damage === 'arts' ? '法术' : d.damage === 'true' ? '真实' : '物理'}` : d.target === 'global' ? '全局指令' : d.target === 'ally' ? '己方目标' : '敌方目标'}</span></div>
-              {d.kind === 'operator' && <div className="card-combat"><b title={d.profession === '医疗' ? '治疗量' : '攻击力'}>{d.power}</b><span>{professionShort[d.profession!]}</span><b title="生命">{d.hp}</b></div>}<i className="test-stamp">TEST</i>
+        </section>
+        <div className="board-key"><span><i className="friendly-dot" /> 部署区</span><span><i className="enemy-dot" /> 目标点</span></div>
+        <div className="side-piles">
+          <button className="pile discard" onClick={() => { setPile({ side: viewer, zone: 'discard' }); setPanel('pile'); }}><span className="pile-glyph">▤</span><b>{view.players[viewer].discard.length}</b><span>弃牌堆</span></button>
+          <button className="pile deck" onClick={() => setToast('抽牌堆顺序隐藏；自己的回合开始自动抽 2 张')}><Mark small /><b>{view.players[viewer].deckCount}</b><span>抽牌堆</span></button>
+        </div>
+        <div className="log-strip"><span>作战记录</span><p>{game.logs.at(-1)?.text}</p><button onClick={() => setPanel('save')}>日志与存档 ↗</button></div>
+      </aside>
+      <section className="map-section" ref={mapRef} data-intent={intent}>
+        <div className="map-topline"><span>战场网格 · 7 × 9</span><span>{hovered && gridCoords ? `R${displayPosition(hovered, viewer).r}C${displayPosition(hovered, viewer).c}` : '选择卡牌或干员'}</span></div>
+        <Board model={boardModel} onViewport={setViewport} onCell={cellClick} onHover={setHovered} onHoverUnit={handleHoverUnit}
+          onRight={() => { setDropPick(undefined); setDraggedCard(undefined); }}
+          onDirectionHover={direction => setDropPick(current => current && current.direction !== direction ? { ...current, direction } : current)}
+          onDirection={direction => {
+            if (!dropPick) return;
+            const { cardId, position } = dropPick;
+            setDropPick(undefined);
+            onAction({ type: 'deploy', card: cardId, position, direction });
+          }} />
+        <div className="map-tools"><button aria-label="放大地图" disabled={viewport.zoom >= 3} onClick={() => setViewport(v => ({ ...v, zoom: Math.min(3, v.zoom + .5) }))}>＋</button><button aria-label="还原地图" onClick={() => setViewport({ zoom: 1, x: BOARD_W / 2, y: BOARD_H / 2 })}>{Math.round(viewport.zoom * 100)}%</button></div>
+        {dropPick && <div className="aiming-hud" aria-live="polite"><i>{arrows[((dropPick.direction ?? (game.active === 'blue' ? 0 : 2)) + (viewer === 'red' ? 2 : 0)) % 4]}</i><span>部署朝向</span><small>拖动定向 · 点击箭头</small></div>}
+        <div className="map-bottomline"><span>{dropPick ? '拖出中心标记确定朝向 · 点击周围箭头也可确认' : intent === 'deploy' ? '选择部署区与朝向' : intent === 'move' ? '选择落点与朝向' : intent === 'attack' ? '选择进攻目标' : intent === 'heal' ? '选择治疗目标' : intent === 'command' ? '选择指令目标' : '拖动卡牌部署 · 悬停查看 · 右键取消 · Esc 返回'}</span>
+          {intent !== 'inspect' && <button onClick={() => { setIntent('inspect'); setSelected(undefined); setDropPick(undefined); }}>取消选择 ×</button>}</div>
+        {focused && unitsAt(game, focused).length > 1 && <div className="cell-queue"><span className="eyebrow">当前区块队列</span>{unitsAt(game, focused).map((u, i) => <button key={u.id} onClick={() => chooseUnit(u)}><i className={u.owner === viewer ? 'friendly-dot' : 'enemy-dot'} /><span>{definition(game, u.id).name}</span><small>{u.hp} HP</small><b>#{i + 1}</b></button>)}</div>}
+      </section>
+      <section className={`friendly-rail ${draggedCard ? 'card-in-hand' : ''}`} aria-label="手牌区">
+        <div className="hand-meta">
+          <Resource player={view.players[viewer]} />
+          <div className="action-quota"><span>部署</span><b>{game.players[game.active].deployed}<small>/2</small></b></div>
+          <button className="removed-link" onClick={() => { setPile({ side: viewer, zone: 'removed' }); setPanel('pile'); }}>永久移除 <b>{game.players[viewer].removed.length}</b> →</button>
+        </div>
+        <div className="hand-area"><div className="hand-label"><span>手牌 <b>{view.players[viewer].handCount}/8</b></span><span>{active ? '拖动卡牌部署' : '等待回合交接'}</span></div>
+          <div className={`hand-cards ${draggedCard ? 'card-dragging' : ''}`} ref={handRef}>{handoff ? Array.from({ length: view.players[viewer].handCount }, (_, i) => <div className="card-back" key={i}><Mark small /></div>) : view.players[viewer].hand?.map((card, index, cards) => {
+            const d = catalog[card.definition];
+            const inHand = draggedCard?.cardId === card.id;
+            return <button className={`hand-card ${d.kind === 'command' ? 'command' : ''} ${inHand ? 'drag-card-proxy' : ''} ${tapCard && selected === card.id ? 'tap-selected' : ''}`} key={card.id}
+              style={{ '--fan': `${(index - (cards.length - 1) / 2) * 2.4}deg`, '--fan-lift': `${Math.abs(index - (cards.length - 1) / 2) * 2}px`,
+                ...(inHand ? { left: draggedCard.x, top: draggedCard.y } : {}) } as React.CSSProperties}
+              data-testid={`card-${card.definition}`} data-card-id={card.id} aria-label={`${d.name}，${card.cost}费`}
+              onMouseEnter={() => { setHoveredUnit(undefined); setPreviewed(card.id); }} onMouseLeave={() => setPreviewed(p => (p === card.id ? undefined : p))}
+              onPointerDown={e => startCardDrag(card, e)} onPointerMove={e => moveCardDrag(card, e)}
+              onPointerUp={endCardDrag} onPointerCancel={cancelCardDrag}>
+              <HandCardFace data={d} cost={card.cost} />
+              {inHand && <span className="drag-hint">已拿起 · 拖至战场</span>}
             </button>;
           })}</div></div>
-        <button className="pile deck" onClick={() => setToast('己方抽牌堆顺序隐藏；自己的回合开始自动抽 2 张')}><Mark small /><b>{view.players[viewer].deckCount}</b><span>抽牌堆</span></button>
+        <div className="hand-status">
+          <div className={`turn-beacon ${active ? 'lit' : 'enemy'}`}><i className={`triangle ${active ? 'down' : 'up'}`} /><span>{active ? '行动中' : '等待'}</span></div>
+          <div className="hand-score">
+            {[viewer, other(viewer)].map(side => <div className={`score-row ${side !== viewer ? 'enemy' : ''}`} key={side} title="抵达进度"><div>{[0, 1, 2].map(i => <i key={i} className={i < game.players[side].score ? 'scored' : ''} />)}</div><b>{game.players[side].score}/3</b></div>)}
+          </div>
+          <button className="end-turn" disabled={!active || game.phase !== 'action'} onClick={() => onAction({ type: 'end' })}>{computerTurn ? '对手行动中' : '结束回合'} <span>{computerTurn ? '···' : '→'}</span></button>
+        </div>
       </section>
-      <div className="log-strip"><span>作战记录</span><p>{game.logs.at(-1)?.text}</p><button onClick={() => setPanel('save')}>日志与存档 ↗</button></div>
+      <aside className="info-panel" data-kind={infoUnitData ? 'unit' : infoCardData ? 'card' : 'empty'}>
+        <div className="section-label">情报 <span>DETAIL</span></div><div className="info-scroll">
+        {game && infoUnitData && infoUnitObj ? <>
+          <div className="tooltip-title"><span>{infoUnitData.profession} <i>测试卡</i></span><h2>{infoUnitData.name}</h2><p>{infoUnitData.description}</p></div>
+          <div className="tooltip-stats"><div><span>生命</span><b>{infoUnitObj.hp}<small>/{infoUnitData.hp}</small></b></div><div><span>{infoUnitData.profession === '医疗' ? '治疗' : infoUnitData.damage === 'arts' ? '法伤' : infoUnitData.damage === 'true' ? '真伤' : '物伤'}</span><b>{infoUnitData.power}</b></div>
+            <div><span>物抗 / 法抗</span><b>{infoUnitData.armor}<small> / {infoUnitData.resist}</small></b></div><div><span>阻挡</span><b>{infoUnitData.block}</b></div></div>
+          <div className="status-tags">{infoUnitObj.deployed === game.turn && <span>部署休整</span>}{infoUnitObj.moved && <span>本回合已移动</span>}{blocked(game, infoUnitObj) && <span>被阻挡</span>}
+            {frozen(game, infoUnitObj) && <span>冻结</span>}{infoUnitObj.cold > 0 && <span>寒冷 {infoUnitObj.cold} 层</span>}{infoUnitObj.smoke && <span>烟雾</span>}{infoUnitObj.nerve && <span>神经待发</span>}{infoUnitObj.immuneUntil >= game.turn && <span>元素免疫</span>}</div>
+          <div className="skill-box"><div><b>{infoUnitData.skill!.name}</b><span>{infoUnitObj.skillActive ? infoUnitData.skill!.type === 'ammo' ? `弹药 ${infoUnitObj.ammo}` : '技能生效中' : `${infoUnitObj.charge}/${infoUnitData.skill!.turns + infoUnitObj.extraCharge}`}</span></div>
+            <div className="charge-line"><i style={{ width: `${infoUnitObj.skillActive ? 100 : 100 * infoUnitObj.charge / (infoUnitData.skill!.turns + infoUnitObj.extraCharge)}%` }} /></div></div>
+          <div className="element-detail"><span>元素累计 {Object.values(infoUnitObj.elements).reduce((a, b) => a + b, 0)}/{ELEMENT_THRESHOLD}</span><div>{(['burn', 'nerve', 'decay'] as const).map(e => <small key={e}>{elementName[e]} {infoUnitObj.elements[e]}</small>)}</div></div>
+        </> : game && infoCardData && infoCard ? <>
+          <div className="tooltip-title"><span>{infoCardData.profession ?? `${infoCardData.grade} 级指令`} <i>测试卡</i></span><h2>{infoCardData.name}</h2></div>
+          <CardArt data={infoCardData} large />
+          <div className="cost-detail"><span>当前费用</span><b>{infoCard.cost} ◇</b></div>
+          <p className="tooltip-desc">{infoCardData.description}</p>
+          {infoCardData.kind === 'operator' && <p className="hint">拖动到部署区即可部署。</p>}
+        </> : <div className="info-empty"><Mark /><p>悬停手牌或战场棋子<br />查看对应情报</p><span>HOVER TO INSPECT</span></div>}
+      </div>
+          {infoUnitObj && infoUnitData && infoUnitFriendly && active && <div className="operator-actions">
+            <button className={intent === 'move' && selected === infoUnitObj.id ? 'active' : ''} onClick={() => { setSelected(infoUnitObj.id); setIntent('move'); }}>移动 <span>{infoUnitObj.moved ? '已使用' : '选择范围'}</span></button>
+            <button className={(intent === 'attack' || intent === 'heal') && selected === infoUnitObj.id ? 'active' : ''} onClick={() => { setSelected(infoUnitObj.id); setIntent(infoUnitData.profession === '医疗' ? 'heal' : 'attack'); }}>{infoUnitData.profession === '医疗' ? '治疗' : '攻击'}<span>{actionCost(game, infoUnitObj, infoUnitData.profession === '医疗')} ◇</span></button>
+            <button onClick={() => onAction({ type: infoUnitObj.skillActive ? 'closeSkill' : 'skill', unit: infoUnitObj.id })}>{infoUnitObj.skillActive ? '关闭技能' : '开启技能'}</button>
+            <button className="retreat" onClick={() => setPending({ action: { type: 'retreat', unit: infoUnitObj.id }, title: '撤退干员', description: `「${infoUnitData.name}」洗入弃牌堆，后续部署费 +5，不回复指挥点；撤退不限次数。` })}>撤退</button>
+          </div>}
+      </aside>
     </main>}
 
     {game && page === 'battle' && !handoff && game.phase !== 'over' && <div className="turn-announcement" key={`${game.turn}-${opponentMode}`} aria-hidden="true"><span>{game.active === viewer ? '你的回合' : opponentMode === 'computer' ? '训练对手回合' : '敌方回合'}</span><small>TURN {String(game.turn).padStart(2, '0')}</small></div>}
     {computerTurn && page === 'battle' && <div className="thinking-indicator" role="status"><i /><span>训练对手正在行动</span></div>}
-    {dragGhost && view?.visibleCards[dragGhost.id] && <div className="drag-ghost" style={{ left: dragGhost.x, top: dragGhost.y }}><CardArt data={catalog[view.visibleCards[dragGhost.id].definition]} /><b>{catalog[view.visibleCards[dragGhost.id].definition].name}</b></div>}
     {page === 'battle' && <div className="rotate-device"><Mark /><h2>横屏展开战场</h2><p>将手机横过来，获得完整棋盘和操作区域。</p><button className="secondary" onClick={() => setPage('home')}>返回主菜单</button></div>}
 
     {pending && game && <Modal title={pending.title} onClose={() => setPending(undefined)}><p className="confirm-description">{pending.description}</p>
@@ -453,7 +607,7 @@ export function App() {
     </Modal>}
 
     {handoff && <div className="handoff-screen"><Mark /><span className="eyebrow">PASS THE COMMAND</span><h1>请交给{sideName(handoff)}指挥官</h1><p>双方手牌已遮蔽。下一位玩家确认后，<br />地图旋转至其视角，显示自己的手牌。</p>
-      <button className="primary" onClick={() => { setViewer(handoff); setHandoff(undefined); setIntent('inspect'); setSelected(undefined); setPending(undefined); setPanel(undefined); }}>我是{sideName(handoff)}，开始回合 →</button></div>}
+      <button className="primary" onClick={() => { setViewer(handoff); setHandoff(undefined); setIntent('inspect'); setSelected(undefined); setPending(undefined); setPanel(undefined); setDropPick(undefined); }}>我是{sideName(handoff)}，开始回合 →</button></div>}
 
     {game?.phase === 'discard' && !handoff && !computerTurn && page === 'battle' && <Modal title={`手牌超限 · 请选择 ${game.players[game.active].hand.length - 8} 张弃牌`}>
       <p className="confirm-description">被弃置的牌洗入弃牌堆，不增加费用。选择完成前不能继续行动。</p>
@@ -486,17 +640,18 @@ export function App() {
     {panel === 'save' && <Modal title="对局存档与作战记录" wide onClose={() => setPanel(undefined)}>
       <div className="save-actions"><button className="primary" disabled={!game} onClick={() => game && saveGame(game, opponentMode).then(() => { setToast('已保存当前对局'); setCanResume(true); }).catch(e => setToast(e.message))}>保存当前对局</button>
         <button className="secondary" onClick={resume} disabled={!canResume}>载入本地存档</button><button className="secondary" onClick={exportGame} disabled={!game}>导出对局 JSON</button><button className="secondary" onClick={() => importInput.current?.click()}>导入对局</button></div>
-      <p className="hint">每次行动后自动保存，切到后台时也会保存。导出的私有对局包含双方手牌，仅用于本机存档或开发复现；导入后按本机双人模式继续。</p>
+      <p className="hint">每次行动后与切到后台时自动保存；也可手动保存。导出的私有对局包含双方手牌，仅用于本机存档或开发复现。</p>
       <div className="full-log">{game?.logs.slice().reverse().map(entry => <div key={entry.id}><span>T{entry.turn.toString().padStart(2, '0')}</span><p>{entry.text}</p></div>)}</div>
     </Modal>}
-    {panel === 'pile' && pile && game && <Modal title={`${pile.side === viewer ? '我方' : '敌方'}${pile.zone === 'discard' ? '弃牌堆' : '永久移除区'}`} onClose={() => setPanel(undefined)}>
+    {panel === 'pile' && pile && game && <Modal title={`${sideName(pile.side)}${pile.zone === 'discard' ? '弃牌堆' : '永久移除区'}`} onClose={() => setPanel(undefined)}>
       <p className="hint">{pile.zone === 'discard' ? '卡费保留；只有抽牌堆为空且需要抽牌时才洗回。展示顺序不代表未来抽牌顺序。' : '已抵达干员本局无法再使用，不参与牌库循环。'}</p>
       <div className="pile-list">{game.players[pile.side][pile.zone].map(id => <div key={id}><span>{catalog[game.cards[id].definition].name}</span><b>当前费用 ◇{game.cards[id].cost}</b></div>)}</div>
       {!game.players[pile.side][pile.zone].length && <div className="empty-state">此区域暂无卡牌</div>}
     </Modal>}
     <input ref={importInput} type="file" accept=".json,application/json" hidden onChange={async e => {
       const file = e.target.files?.[0]; if (!file) return;
-      try { const next = loadGame(await file.text()); setGame(next); setOpponentMode('local'); setPage('battle'); setHandoff(next.phase === 'over' ? undefined : next.active); setPanel(undefined); setSelected(undefined); setPending(undefined); setEffect(undefined); setViewport({ zoom: 1, x: 410, y: 410 }); setToast('对局导入成功'); }
+      if (file.size > 2 * 1024 * 1024) { setToast('文件过大，导入上限为 2 MB'); e.target.value = ''; return; }
+      try { const next = loadGame(await file.text()); setGame(next); setOpponentMode('local'); setViewport({ zoom: 1, x: BOARD_W / 2, y: BOARD_H / 2 }); setTapCard(false); setDropPick(undefined); setPage('battle'); setHandoff(next.phase === 'over' ? undefined : next.active); setPanel(undefined); setSelected(undefined); setPending(undefined); setToast('对局导入成功'); }
       catch (error) { setToast(error instanceof Error ? error.message : '导入失败，原对局已保留'); }
       e.target.value = '';
     }} />

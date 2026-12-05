@@ -7,7 +7,7 @@ declare global {
 }
 export const nativeMobile = Capacitor.isNativePlatform();
 export const desktopClient = !!window.reconnectionDesktop;
-export const platformName = nativeMobile ? 'ANDROID' : desktopClient ? 'WINDOWS' : 'WEB';
+export const platformName = nativeMobile ? Capacitor.getPlatform().toUpperCase() : desktopClient ? 'WINDOWS' : 'WEB';
 export async function toggleFullscreen() {
   if (window.reconnectionDesktop) return window.reconnectionDesktop.toggleFullscreen();
   if (nativeMobile) return;
