@@ -1,0 +1,15 @@
+{
+  "appId": "com.reconnection.tactics",
+  "appName": "再连接",
+  "webDir": "dist",
+  "backgroundColor": "#171c19",
+  "android": {
+    "backgroundColor": "#171c19",
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false
+  },
+  "ios": {
+    "backgroundColor": "#171c19",
+    "contentInset": "never"
+  }
+}

@@ -1,36 +1,72 @@
 import { useEffect, useRef } from 'react';
 import Phaser from 'phaser';
-import type { CardDefinition, Position, Side, Unit } from '../../../packages/rules/types';
+import type { Action, CardDefinition, Position, Side, Unit } from '../../../packages/rules/types';
 
 export const BOARD_SIZE = 820;
 const TILE = 80, PAD = 50;
 export interface BoardUnit extends Unit { data: CardDefinition }
+export interface MapViewport { zoom: number; x: number; y: number }
+export interface BoardEffect {
+  id: number; type: Action['type']; from?: Position; to?: Position;
+  changes: Array<Position & { amount: number; removed: boolean; label?: string }>;
+}
 export interface BoardModel {
   viewer: Side; active: Side; turn: number; units: BoardUnit[]; selected?: string;
   highlights: Position[]; costs: Record<string, number>; focused?: Position; kind?: string;
+  viewport: MapViewport; effect?: BoardEffect;
 }
-interface BoardProps { model: BoardModel; onCell: (p: Position) => void; onHover: (p?: Position) => void }
+interface BoardProps { model: BoardModel; onCell: (p: Position) => void; onHover: (p?: Position) => void; onViewport: (viewport: MapViewport) => void }
 export function displayPosition(p: Position, viewer: Side): Position { return viewer === 'blue' ? p : { r: 10 - p.r, c: 10 - p.c }; }
 
 class TacticalScene extends Phaser.Scene {
   dataModel?: BoardModel;
   cellClick: (p: Position) => void = () => {};
   cellHover: (p?: Position) => void = () => {};
+  changeViewport: (viewport: MapViewport) => void = () => {};
   private art?: Phaser.GameObjects.Graphics;
   private labels: Phaser.GameObjects.Text[] = [];
   private lastHover = '';
+  private lastEffect = -1;
+  private down?: { id: number; x: number; y: number; center: MapViewport };
+  private pinching?: { distance: number; zoom: number };
+  private wasPinching = false;
+  private updateViewport(value: MapViewport) {
+    value.zoom = Phaser.Math.Clamp(value.zoom, 1, 2);
+    const edge = 410 / value.zoom;
+    value.x = Phaser.Math.Clamp(value.x, edge, 820 - edge); value.y = Phaser.Math.Clamp(value.y, edge, 820 - edge);
+    this.cameras.main.setZoom(value.zoom).centerOn(value.x, value.y);
+    this.changeViewport(value);
+  }
   create() {
     this.art = this.add.graphics();
     this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
       if (pointer.rightButtonDown()) return;
-      const p = this.position(pointer.x, pointer.y);
-      if (p) this.cellClick(p);
+      this.down = { id: pointer.id, x: pointer.x, y: pointer.y, center: { ...this.dataModel!.viewport } };
     });
     this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
-      const p = this.position(pointer.x, pointer.y); const key = p ? `${p.r}:${p.c}` : '';
+      const pressed = this.input.manager.pointers.filter(p => p.isDown);
+      if (pressed.length >= 2) {
+        const distance = Phaser.Math.Distance.Between(pressed[0].x, pressed[0].y, pressed[1].x, pressed[1].y);
+        this.pinching ??= { distance, zoom: this.dataModel!.viewport.zoom };
+        this.wasPinching = true;
+        this.updateViewport({ ...this.dataModel!.viewport, zoom: this.pinching.zoom * distance / Math.max(1, this.pinching.distance) }); return;
+      }
+      if (this.down?.id === pointer.id && pointer.isDown && this.down.center.zoom > 1) {
+        this.updateViewport({ ...this.down.center, x: this.down.center.x - (pointer.x - this.down.x) / this.down.center.zoom, y: this.down.center.y - (pointer.y - this.down.y) / this.down.center.zoom }); return;
+      }
+      const world = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+      const p = this.position(world.x, world.y); const key = p ? `${p.r}:${p.c}` : '';
       if (key !== this.lastHover) { this.lastHover = key; this.cellHover(p); }
     });
-    this.input.on('gameout', () => { this.lastHover = ''; this.cellHover(undefined); });
+    this.input.on('pointerup', (pointer: Phaser.Input.Pointer) => {
+      const down = this.down; this.down = undefined;
+      if (!this.wasPinching && down?.id === pointer.id && Phaser.Math.Distance.Between(down.x, down.y, pointer.x, pointer.y) < 9) {
+        const world = this.cameras.main.getWorldPoint(pointer.x, pointer.y), p = this.position(world.x, world.y);
+        if (p) this.cellClick(p);
+      }
+      if (!this.input.manager.pointers.some(p => p.isDown)) { this.wasPinching = false; this.pinching = undefined; }
+    });
+    this.input.on('gameout', () => { this.lastHover = ''; this.down = undefined; this.cellHover(undefined); });
     this.paint();
   }
   private position(x: number, y: number): Position | undefined {
@@ -45,6 +81,7 @@ class TacticalScene extends Phaser.Scene {
   paint() {
     if (!this.art || !this.dataModel) return;
     const m = this.dataModel, g = this.art;
+    this.cameras.main.setZoom(m.viewport.zoom).centerOn(m.viewport.x, m.viewport.y);
     this.labels.forEach(label => label.destroy()); this.labels = []; g.clear();
     g.fillStyle(0xb9b7a0); g.fillRect(0, 0, BOARD_SIZE, BOARD_SIZE);
     g.lineStyle(2, 0x69735c); g.strokeRect(PAD - 8, PAD - 8, TILE * 9 + 16, TILE * 9 + 16);
@@ -134,18 +171,50 @@ class TacticalScene extends Phaser.Scene {
       if (badges.length) { g.fillStyle(0x31432c); g.fillRect(left - 2, top - 11, width + 4, 10); this.text(x, top - 6, badges.join('·'), 9, '#f0db9e'); }
     }
     this.text(BOARD_SIZE / 2, BOARD_SIZE - 17, 'RHODES ISLAND  /  OPERATIONS MAP 09', 10, '#647254');
+    if (m.effect && m.effect.id !== this.lastEffect) { this.lastEffect = m.effect.id; this.playEffect(m.effect); }
+    if (!m.effect) this.lastEffect = -1;
+  }
+  private playEffect(effect: BoardEffect) {
+    const point = (p: Position) => { const v = displayPosition(p, this.dataModel!.viewer); return { x: PAD + (v.c - .5) * TILE, y: PAD + (v.r - .5) * TILE }; };
+    const color = effect.type === 'heal' ? 0x7fbf90 : effect.type === 'attack' ? 0xc47d4c : 0xf2d687;
+    if (effect.to) {
+      const to = point(effect.to), ring = this.add.circle(to.x, to.y, 12, color, .15).setStrokeStyle(3, color).setDepth(21);
+      this.tweens.add({ targets: ring, scale: 2.8, alpha: 0, duration: 480, onComplete: () => ring.destroy() });
+      if (effect.from) {
+        const from = point(effect.from);
+        if (from.x !== to.x || from.y !== to.y) {
+          const trail = this.add.graphics().setDepth(19); trail.lineStyle(3, color, .65); trail.lineBetween(from.x, from.y, to.x, to.y);
+          this.tweens.add({ targets: trail, alpha: 0, duration: 600, onComplete: () => trail.destroy() });
+          const projectile = effect.type === 'move' ? this.add.rectangle(from.x, from.y, 38, 50, 0xe5d8ad, .6).setStrokeStyle(2, color) : this.add.circle(from.x, from.y, 7, color);
+          projectile.setDepth(22);
+          this.tweens.add({ targets: projectile, x: to.x, y: to.y, alpha: 0, duration: effect.type === 'move' ? 360 : 220, ease: 'Cubic.Out', onComplete: () => projectile.destroy() });
+        }
+      }
+    }
+    effect.changes.forEach((change, index) => {
+      const p = point(change), positive = change.amount > 0;
+      const label = this.add.text(p.x + (index % 2 ? 15 : -10), p.y - 24, change.label ?? `${positive ? '+' : '−'}${Math.abs(change.amount)}`, {
+        fontFamily: '"Microsoft YaHei", sans-serif', fontSize: change.label ? 24 : 32, fontStyle: 'bold', color: change.label ? '#f4dfa4' : positive ? '#d5efb8' : '#ffe0b2', stroke: '#31372a', strokeThickness: 5,
+      }).setOrigin(.5).setDepth(30);
+      this.tweens.add({ targets: label, y: label.y - 55, alpha: 0, delay: 160, duration: 680, ease: 'Cubic.Out', onComplete: () => label.destroy() });
+      if (change.removed) {
+        const flare = this.add.rectangle(p.x, p.y, 54, 66, color, .35).setDepth(20);
+        this.tweens.add({ targets: flare, scale: 1.4, alpha: 0, duration: 430, onComplete: () => flare.destroy() });
+      }
+    });
   }
 }
-export function Board({ model, onCell, onHover }: BoardProps) {
+export function Board({ model, onCell, onHover, onViewport }: BoardProps) {
   const container = useRef<HTMLDivElement>(null), scene = useRef<TacticalScene | null>(null);
-  const current = useRef({ model, onCell, onHover }); current.current = { model, onCell, onHover };
+  const current = useRef({ model, onCell, onHover, onViewport }); current.current = { model, onCell, onHover, onViewport };
   useEffect(() => {
     const tactical = new TacticalScene({ key: 'tactical' });
     tactical.dataModel = current.current.model;
     tactical.cellClick = p => current.current.onCell(p); tactical.cellHover = p => current.current.onHover(p);
+    tactical.changeViewport = value => current.current.onViewport(value);
     scene.current = tactical;
     const game = new Phaser.Game({ type: Phaser.CANVAS, width: BOARD_SIZE, height: BOARD_SIZE, parent: container.current!,
-      backgroundColor: '#b9b7a0', scene: tactical, render: { antialias: true }, audio: { noAudio: true },
+      backgroundColor: '#b9b7a0', scene: tactical, render: { antialias: true }, audio: { noAudio: true }, input: { activePointers: 2 },
       scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH } });
     return () => { game.destroy(true); scene.current = null; };
   }, []);

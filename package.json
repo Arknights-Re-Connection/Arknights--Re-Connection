@@ -1,6 +1,6 @@
 {
   "name": "arknights-reconnection-prototype",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,17 +9,31 @@
     "preview": "vite preview --host 127.0.0.1",
     "test": "vitest run --config vitest.config.ts",
     "test:watch": "vitest --config vitest.config.ts",
-    "test:browser": "node scripts/browser-smoke.mjs"
+    "test:browser": "node scripts/browser-smoke.mjs",
+    "test:mobile": "node scripts/mobile-smoke.mjs",
+    "test:desktop": "node scripts/desktop-smoke.mjs",
+    "desktop:dev": "electron apps/desktop/main.cjs",
+    "desktop:build": "npm run build && node scripts/build-desktop.mjs",
+    "android:build": "powershell.exe -NoProfile -File scripts/build-android.ps1"
   },
   "dependencies": {
+    "@capacitor/android": "9.1.0",
+    "@capacitor/app": "9.0.2",
+    "@capacitor/core": "9.1.0",
+    "@capacitor/filesystem": "9.0.0",
+    "@capacitor/screen-orientation": "9.0.2",
+    "@capacitor/share": "9.0.2",
     "phaser": "3.90.0",
     "react": "19.3.0",
     "react-dom": "19.3.0"
   },
   "devDependencies": {
+    "@capacitor/cli": "9.1.0",
+    "@electron/packager": "20.3.1",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.1.1",
+    "electron": "45.6.1",
     "playwright": "1.63.0",
     "typescript": "5.9.3",
     "vite": "8.3.2",
